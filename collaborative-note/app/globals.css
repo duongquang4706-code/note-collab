@@ -1,0 +1,153 @@
+@import "tailwindcss";
+
+:root {
+  --background: #ffffff;
+  --foreground: #171717;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0a0a0a;
+    --foreground: #ededed;
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: Arial, Helvetica, sans-serif;
+}
+
+/* ---------- Tiptap editor ---------- */
+
+/* ProseMirror gan class nay vao .ProseMirror; Tailwind preflight xoa het margin. */
+.note-editor-content {
+  outline: none;
+  color: inherit;
+}
+
+.note-editor-content > * + * {
+  margin-top: 0.75em;
+}
+
+.note-editor-content h1 {
+  font-size: 1.5rem;
+  line-height: 1.3;
+  font-weight: 700;
+}
+
+.note-editor-content h2 {
+  font-size: 1.25rem;
+  line-height: 1.35;
+  font-weight: 600;
+}
+
+.note-editor-content h3 {
+  font-size: 1.05rem;
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+.note-editor-content ul {
+  list-style: disc;
+  padding-left: 1.4em;
+}
+
+.note-editor-content ol {
+  list-style: decimal;
+  padding-left: 1.4em;
+}
+
+.note-editor-content li > p {
+  margin: 0;
+}
+
+.note-editor-content blockquote {
+  border-left: 3px solid rgb(212 212 216);
+  padding-left: 0.9em;
+  color: rgb(82 82 91);
+}
+
+@media (prefers-color-scheme: dark) {
+  .note-editor-content blockquote {
+    border-left-color: rgb(63 63 70);
+    color: rgb(161 161 170);
+  }
+}
+
+.note-editor-content code {
+  background: rgb(244 244 245);
+  padding: 0.1em 0.35em;
+  border-radius: 0.25rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+}
+
+.note-editor-content pre {
+  background: rgb(24 24 27);
+  color: rgb(244 244 245);
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  overflow-x: auto;
+}
+
+.note-editor-content pre code {
+  background: transparent;
+  padding: 0;
+  color: inherit;
+}
+
+.note-editor-content a {
+  color: rgb(37 99 235);
+  text-decoration: underline;
+}
+
+.note-editor-content hr {
+  border: none;
+  border-top: 1px solid rgb(228 228 231);
+  margin: 1.25em 0;
+}
+
+/* M8: anh dinh kem. Gioi han theo be rong editor de khong lam vo layout. */
+.note-editor-content img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 0.5rem;
+  border: 1px solid rgb(228 228 231);
+}
+
+.note-editor-content img.ProseMirror-selectednode {
+  outline: 2px solid rgb(37 99 235);
+  outline-offset: 2px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .note-editor-content code {
+    background: rgb(39 39 42);
+  }
+
+  .note-editor-content a {
+    color: rgb(96 165 250);
+  }
+
+  .note-editor-content hr {
+    border-top-color: rgb(39 39 42);
+  }
+}
+
+/* Placeholder: Tiptap dat data-placeholder len node rong. */
+.note-editor-content p.is-empty:first-child::before,
+.note-editor-content p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  height: 0;
+  pointer-events: none;
+  color: rgb(161 161 170);
+}

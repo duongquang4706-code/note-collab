@@ -1,0 +1,256 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  NoteCollab edge layer - CloudFront distribution + WAF + rewrite function +
+  OAC + signed-cookie key group. Stack nay tao o us-east-1 (WAF scope CLOUDFRONT).
+
+Parameters:
+  FrontendBucket:
+    Type: String
+    Default: notecollab-frontend-602316870279
+  ImagesBucket:
+    Type: String
+    Default: notecollab-images-dev-602316870279
+  BucketRegion:
+    Type: String
+    Default: ap-southeast-1
+  ApiDomain:
+    Type: String
+    Default: mgeumylzf0.execute-api.ap-southeast-1.amazonaws.com
+  OriginVerify:
+    Type: String
+    Default: nc-cf-2026-6f3a91
+    Description: Shared secret CloudFront gui kem khi goi API Gateway.
+  PublicKeyPem:
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /notecollab/edge-public-key
+    Description: >-
+      Ten SSM parameter (String) chua public key PEM de ky signed cookie.
+      CloudFormation doc gia tri luc deploy.
+
+Resources:
+  # ---------- Signed cookie cho /img/* ----------
+  ImagesPublicKey:
+    Type: AWS::CloudFront::PublicKey
+    Properties:
+      PublicKeyConfig:
+        CallerReference: notecollab-edge-signer-2026-11
+        Name: notecollab-edge-signer
+        Comment: Ky signed cookie cho /img/*
+        EncodedKey: !Ref PublicKeyPem
+
+  ImagesKeyGroup:
+    Type: AWS::CloudFront::KeyGroup
+    Properties:
+      KeyGroupConfig:
+        Name: notecollab-edge-images
+        Comment: Signed cookie cho /img/*
+        Items:
+          - !Ref ImagesPublicKey
+
+  # ---------- OAC cho 2 bucket S3 ----------
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: notecollab-edge-oac
+        Description: Doc S3 private qua SigV4
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # ---------- Function rewrite (thay cho ip-filter cu) ----------
+  RewriteFunction:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: nc-rewrite
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Rewrite index.html + strip /api, /img
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+            var request = event.request;
+            var uri = request.uri;
+            if (uri.indexOf("/img/") === 0) {
+                request.uri = uri.substring(4);
+                return request;
+            }
+            if (uri.indexOf("/api/") === 0) {
+                request.uri = uri.substring(4);
+                return request;
+            }
+            if (uri.endsWith("/")) {
+                request.uri = uri + "index.html";
+            } else if (uri.indexOf(".") === -1) {
+                request.uri = uri + "/index.html";
+            }
+            return request;
+        }
+
+  # ---------- WAF ----------
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: notecollab-edge-waf
+      Scope: CLOUDFRONT
+      Description: Managed rules + rate limit cho NoteCollab
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: notecollab-edge-waf
+      Rules:
+        - Name: AWSManagedRulesCommonRuleSet
+          Priority: 1
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+              # Rule nay mac dinh chan body > 8 KB -> ha ve Count de khong
+              # chan viec luu note lon.
+              RuleActionOverrides:
+                - Name: SizeRestrictions_BODY
+                  ActionToUse:
+                    Count: {}
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: nc-common
+        - Name: AWSManagedRulesKnownBadInputsRuleSet
+          Priority: 2
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesKnownBadInputsRuleSet
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: nc-bad-inputs
+        - Name: AWSManagedRulesAmazonIpReputationList
+          Priority: 3
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesAmazonIpReputationList
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: nc-ip-reputation
+        - Name: RateLimitPerIp
+          Priority: 4
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              Limit: 300
+              AggregateKeyType: IP
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: nc-rate-limit
+
+  # ---------- Distribution ----------
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: NoteCollab (CloudFront + WAF + OAC + signed cookie)
+        Enabled: true
+        HttpVersion: http2
+        IPV6Enabled: true
+        PriceClass: PriceClass_200
+        DefaultRootObject: index.html
+        WebACLId: !GetAtt WebAcl.Arn
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        Restrictions:
+          GeoRestriction:
+            RestrictionType: none
+        Origins:
+          - Id: frontend
+            DomainName: !Sub "${FrontendBucket}.s3.${BucketRegion}.amazonaws.com"
+            S3OriginConfig: {}
+            OriginAccessControlId: !Ref OriginAccessControl
+          - Id: images
+            DomainName: !Sub "${ImagesBucket}.s3.${BucketRegion}.amazonaws.com"
+            S3OriginConfig: {}
+            OriginAccessControlId: !Ref OriginAccessControl
+          - Id: api
+            DomainName: !Ref ApiDomain
+            CustomOriginConfig:
+              HTTPPort: 80
+              HTTPSPort: 443
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols:
+                - TLSv1.2
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !Ref OriginVerify
+        DefaultCacheBehavior:
+          TargetOriginId: frontend
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          Compress: true
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt RewriteFunction.FunctionARN
+        CacheBehaviors:
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+              - PUT
+              - PATCH
+              - POST
+              - DELETE
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            Compress: true
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt RewriteFunction.FunctionARN
+          - PathPattern: /img/*
+            TargetOriginId: images
+            ViewerProtocolPolicy: https-only
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            Compress: true
+            TrustedKeyGroups:
+              - !Ref ImagesKeyGroup
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt RewriteFunction.FunctionARN
+
+Outputs:
+
+Outputs:
+  DistributionId:
+    Value: !Ref Distribution
+  DistributionDomainName:
+    Value: !GetAtt Distribution.DomainName
+  WebAclArn:
+    Value: !GetAtt WebAcl.Arn
+  KeyGroupId:
+    Value: !Ref ImagesKeyGroup
+  PublicKeyId:
+    Value: !Ref ImagesPublicKey
+  FunctionArn:
+    Value: !GetAtt RewriteFunction.FunctionARN
+

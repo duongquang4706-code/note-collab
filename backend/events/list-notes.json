@@ -1,0 +1,8 @@
+{
+  "routeKey": "GET /notes",
+  "rawPath": "/notes",
+  "headers": {},
+  "requestContext": {
+    "http": { "method": "GET" }
+  }
+}

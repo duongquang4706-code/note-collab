@@ -1,0 +1,23 @@
+# ban đầu định làm bằng amplify thử mà đổi xài cloudfront file này ko có xài
+version: 1
+applications:
+  - appRoot: collaborative-note # <-- Replace with your actual folder path
+    frontend:
+      phases:
+        preBuild:
+          commands:
+            # - cd collaborative-note
+
+            - npm install
+        build:
+          commands:
+            # - cd collaborative-note
+            - npm run build
+      artifacts:
+        baseDirectory: .next
+        files:
+          - "**/*"
+      cache:
+        paths:
+          - .next/cache/**/*
+          - node_modules/**/*

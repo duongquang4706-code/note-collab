@@ -1,0 +1,784 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: NoteCollab backend - notes CRUD (HTTP API + Lambda + DynamoDB)
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - prod
+      - local
+  # Rong khi deploy len AWS. Khi chay local se truyen:
+  #   --parameter-overrides DdbEndpoint=http://host.docker.internal:8000
+  DdbEndpoint:
+    Type: String
+    Default: ""
+  # Domain CloudFront cua frontend (dung cho CORS + Cognito callback).
+  FrontendUrl:
+    Type: String
+    Default: "https://d1xcr5mjpcmabb.cloudfront.net"
+  # Marker CloudFront gui kem khi goi origin (X-Origin-Verify). PHAI khop voi
+  # header trong origin "apigw-notecollab" cua distribution E3UMYRGNB33V0A.
+  # Shared secret giua CloudFront va Lambda: nguoi ngoai khong co quyen AWS thi
+  # khong doc duoc (cloudfront:GetDistributionConfig / lambda:GetFunctionConfiguration).
+  # Tac dung: chan goi thang execute-api; xac thuc nguoi dung van la JWT.
+  OriginVerify:
+    Type: String
+    Default: "nc-cf-2026-6f3a91"
+  # ID cua CloudFront public key dung de ky signed cookie cho /img/*.
+  # Lay tu output "PublicKeyId" cua stack notecollab-edge.
+  ImageCookieKeyPairId:
+    Type: String
+    Default: "K2QGWV0W2BRVQE"
+  # M7: email nhan canh bao. Sau khi deploy phai bam link xac nhan trong mail,
+  # neu khong thi alarm chi doi trang thai chu khong gui duoc gi.
+  AlertEmail:
+    Type: String
+    Default: "duongquang4706@gmail.com"
+    AllowedPattern: "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Timeout: 10
+    MemorySize: 256
+    Environment:
+      Variables:
+        STAGE: !Ref Stage
+
+Resources:
+  # ---------- Cua vao ----------
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      # M7: chan spam o tang gateway. Don vi la request/giay.
+      # Burst 20 cho phep mot dot ngan, on dinh 10/giay. Autosave 0,8 giay chi
+      # ton ~1,25 request/giay nen nguoi dung that khong bao gio cham nguong.
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+      # M3: bat buoc JWT cho moi route, tru /hello.
+      Auth:
+        DefaultAuthorizer: CognitoJwt
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+              audience:
+                - !Ref UserPoolClient
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref FrontendUrl
+          - "http://localhost:3000"
+          - "http://localhost:3001"
+        AllowHeaders:
+          - Content-Type
+          - Authorization
+          - X-Debug-User
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+
+  # ---------- Database ----------
+  # 1 bang duy nhat. Xem docs/dynamodb-design.md de hieu PK/SK.
+  NotesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      # Stage quyet dinh ten bang: notecollab-dev / notecollab-local
+      TableName: !Sub "notecollab-${Stage}"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+        - AttributeName: GSI1PK
+          AttributeType: S
+        - AttributeName: GSI1SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: GSI1
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      # M6: presence item tu het. DynamoDB TTL xoa cham (trong ~48h) nen code van
+      # loc theo ttl khi doc; TTL o day chi de khong tich rac vinh vien.
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ---------- Anh dinh kem ----------
+  # Bucket private, khong public. Trinh duyet PUT bang URL da ky, con khi hien
+  # thi di qua Lambda (302 -> URL S3 ky 1 gio) nen khong lo bucket ra ngoai.
+  ImagesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "notecollab-images-${Stage}-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        # Chi cho origin cua app upload truc tiep len S3.
+        CorsRules:
+          - AllowedOrigins:
+              - !Ref FrontendUrl
+              - "http://localhost:3000"
+              - "http://localhost:3001"
+            AllowedMethods:
+              - PUT
+            AllowedHeaders:
+              - "*"
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          # Anh mo coi (note bi xoa) tu het sau 1 nam.
+          - Id: expire-orphan-images
+            Status: Enabled
+            ExpirationInDays: 365
+
+  # ---------- Auth (Cognito) ----------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub "notecollab-users-${Stage}"
+      # Dang nhap bang email thay vi username.
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      MfaConfiguration: "OFF"
+      DeletionProtection: INACTIVE
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "notecollab-web-${Stage}"
+      UserPoolId: !Ref UserPool
+      # SPA: khong co client secret.
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      SupportedIdentityProviders:
+        - COGNITO
+      # Hosted UI (authorization code + PKCE).
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      CallbackURLs:
+        # Static export bat trailingSlash -> URL that su co "/" o cuoi.
+        - "http://localhost:3000/auth/callback"
+        - "http://localhost:3000/auth/callback/"
+        - !Sub "${FrontendUrl}/auth/callback"
+        - !Sub "${FrontendUrl}/auth/callback/"
+      LogoutURLs:
+        - "http://localhost:3000/"
+        - !Sub "${FrontendUrl}/"
+      PreventUserExistenceErrors: ENABLED
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      # Phai unique toan cau.
+      Domain: !Sub "notecollab-${Stage}-${AWS::AccountId}"
+      UserPoolId: !Ref UserPool
+
+  # ---------- Functions ----------
+  HelloFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/handlers/
+      Handler: hello.handler
+      Description: Health check
+      Events:
+        Hello:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /hello
+            Method: GET
+            # Health check phai public.
+            Auth:
+              Authorizer: NONE
+
+  NotesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/handlers/
+      Handler: notes.handler
+      Description: CRUD note
+      Environment:
+        Variables:
+          # Dung !Sub thay vi !Ref: SAM CLI local tra !Ref DynamoDB::Table
+          # ve logical ID ("NotesTable") chu khong phai TableName.
+          TABLE_NAME: !Sub "notecollab-${Stage}"
+          # Rong tren AWS, tro ve DynamoDB Local khi chay local.
+          DDB_ENDPOINT: !Ref DdbEndpoint
+          # M8: bucket chua anh dinh kem.
+          IMAGE_BUCKET: !Ref ImagesBucket
+          # Anh hien thi qua CloudFront (/img/...), khong tra URL S3 da ky.
+          ASSET_BASE_URL: !Ref FrontendUrl
+          # Chan goi thang execute-api (xem ghi chu trong notes.js).
+          ORIGIN_VERIFY: !Ref OriginVerify
+          # Signed cookie cho /img/*: CloudFront ky kiem o edge.
+          IMAGE_COOKIE_KEY_PARAM: /notecollab/cloudfront-image-signer
+          IMAGE_COOKIE_KEY_PAIR_ID: !Ref ImageCookieKeyPairId
+          IMAGE_COOKIE_TTL: "3600"
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref NotesTable
+        - S3CrudPolicy:
+            BucketName: !Ref ImagesBucket
+        - SSMParameterReadPolicy:
+            # Khong co dau "/" dau: SAM ghep thanh arn:...:parameter/<ten>
+            ParameterName: notecollab/cloudfront-image-signer
+        # Doc SecureString can giai ma bang key quan ly cua SSM.
+        - KMSDecryptPolicy:
+            KeyId: 302b5c4c-0db5-4512-9c33-09d919b1b93d
+      Events:
+        ListNotes:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes
+            Method: GET
+        CreateNote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes
+            Method: POST
+        GetNote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}
+            Method: GET
+        UpdateNote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}
+            Method: PUT
+        DeleteNote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}
+            Method: DELETE
+        # M5 - chia se note cho nguoi khac theo email
+        ShareNote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/share
+            Method: POST
+        UnshareNote:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/share/{email}
+            Method: DELETE
+        # M6 - presence: ghi nhip song + nhan danh sach nguoi dang mo
+        Presence:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/presence
+            Method: POST
+        LeavePresence:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/presence
+            Method: DELETE
+        # M6 - lich su phien ban + khoi phuc
+        ListVersions:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/versions
+            Method: GET
+        GetVersion:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/versions/{v}
+            Method: GET
+        RestoreVersion:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/versions/{v}/restore
+            Method: POST
+        # M8 - anh dinh kem
+        PresignImage:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/images
+            Method: POST
+        GetImage:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/images/{file}
+            Method: GET
+            # <img src> khong gui duoc header Authorization. Bao mat dua vao ten
+            # file ngau nhien (capability URL) - xem chu thich trong notes.js.
+            Auth:
+              Authorizer: NONE
+        # Ky signed cookie cho /img/* (CloudFront kiem chu ky o edge)
+        ImageSession:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /images/session
+            Method: POST
+        # M8 - nhom (team workspace)
+        ListGroups:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /groups
+            Method: GET
+        CreateGroup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /groups
+            Method: POST
+        GetGroup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /groups/{gid}
+            Method: GET
+        DeleteGroup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /groups/{gid}
+            Method: DELETE
+        AddGroupMember:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /groups/{gid}/members
+            Method: POST
+        RemoveGroupMember:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /groups/{gid}/members/{email}
+            Method: DELETE
+        ShareNoteToGroup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/groups
+            Method: POST
+        UnshareNoteFromGroup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /notes/{id}/groups/{gid}
+            Method: DELETE
+
+  # ---------- Logs ----------
+  # Dat retention 7 ngay de khong bi tinh tien log ton dong.
+  HelloLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${HelloFunction}"
+      RetentionInDays: 7
+
+  NotesLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${NotesFunction}"
+      RetentionInDays: 7
+
+  # ---------- M7: canh bao & dashboard ----------
+  # 1 topic cho tat ca alarm. Dang ky bang email: phai bam link xac nhan.
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "notecollab-alerts-${Stage}"
+      DisplayName: NoteCollab alerts
+
+  # Mac dinh SNS chi cho chu topic. CloudWatch la service khac nen phai cho
+  # publish tuong minh, va gioi han theo account de khong bi lam dung.
+  AlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlertTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowOwnerAccount
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            # SNS khong chap nhan "sns:*" va ca "sns:Unsubscribe" trong topic
+            # policy (action out of service scope) -> phai liet ke tung action.
+            Action:
+              - sns:GetTopicAttributes
+              - sns:SetTopicAttributes
+              - sns:AddPermission
+              - sns:RemovePermission
+              - sns:DeleteTopic
+              - sns:Subscribe
+              - sns:ListSubscriptionsByTopic
+              - sns:Publish
+            Resource: !Ref AlertTopic
+          - Sid: AllowCloudWatchToPublish
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: "sns:Publish"
+            Resource: !Ref AlertTopic
+            Condition:
+              StringEquals:
+                AWS:SourceAccount: !Ref AWS::AccountId
+
+  AlertEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref AlertTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # Lambda tra 500 cho client nhung van "chay xong", nen metric Errors khong
+  # tang. Bat loi qua log: dong `console.error("Unhandled error:", err)`
+  # -> metric NoteCollab/UnhandledErrors.
+  NotesErrorMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref NotesLogGroup
+      FilterPattern: '"Unhandled error:"'
+      MetricTransformations:
+        - MetricNamespace: NoteCollab
+          MetricName: UnhandledErrors
+          MetricValue: "1"
+          DefaultValue: 0
+
+  # 5 alarm. Period 60 cho alarm loi de demo thay doi trang thai trong ~1 phut;
+  # cac alarm con lai dung 300 giay de do nhieu.
+  NotesErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "notecollab-${Stage}-lambda-errors"
+      AlarmDescription: Lambda NotesFunction nem loi khong bat duoc (timeout, crash, thieu quyen)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref NotesFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  NotesUnhandledErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "notecollab-${Stage}-unhandled-errors"
+      AlarmDescription: Co dong log "Unhandled error" trong NotesFunction (loi duoc catch va tra 500)
+      Namespace: NoteCollab
+      MetricName: UnhandledErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  Api5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "notecollab-${Stage}-api-5xx"
+      AlarmDescription: API Gateway tra 5xx (integration loi, timeout, authorizer loi)
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions:
+        - Name: ApiId
+          Value: !Ref HttpApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  NotesLatencyAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "notecollab-${Stage}-lambda-latency-p95"
+      AlarmDescription: p95 Duration vuot 5s (timeout la 10s) trong 2/3 khoang 5 phut
+      Namespace: AWS/Lambda
+      MetricName: Duration
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref NotesFunction
+      ExtendedStatistic: p95
+      Period: 300
+      EvaluationPeriods: 3
+      DatapointsToAlarm: 2
+      Threshold: 5000
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  TableThrottleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "notecollab-${Stage}-ddb-throttles"
+      AlarmDescription: DynamoDB throttle request (on-demand vuot hot partition hoac tran capacity)
+      Namespace: AWS/DynamoDB
+      MetricName: ThrottledRequests
+      Dimensions:
+        - Name: TableName
+          Value: !Ref NotesTable
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Ref AlertTopic
+      OKActions:
+        - !Ref AlertTopic
+
+  # Mot trang dashboard duy nhat: nhin la biet he thong co dang chay khong.
+  NotesDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "notecollab-${Stage}"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "text",
+              "x": 0, "y": 0, "width": 24, "height": 3,
+              "properties": {
+                "markdown": "# NoteCollab — vận hành\nAlarm gửi về SNS topic `notecollab-alerts-${Stage}` (email đã đăng ký). Bấm vào một alarm để xem chi tiết, hoặc mở tab **Alarms** của CloudWatch.\n\nKịch bản xử lý: alarm lỗi → xem log `/aws/lambda/${NotesFunction}` → nếu do deploy thì rollback, nếu do dữ liệu thì sửa và deploy lại."
+              }
+            },
+            {
+              "type": "alarm",
+              "x": 0, "y": 3, "width": 24, "height": 3,
+              "properties": {
+                "title": "Trạng thái cảnh báo",
+                "alarms": [
+                  "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${NotesErrorsAlarm}",
+                  "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${NotesUnhandledErrorAlarm}",
+                  "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${Api5xxAlarm}",
+                  "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${NotesLatencyAlarm}",
+                  "arn:aws:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${TableThrottleAlarm}"
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 6, "width": 8, "height": 6,
+              "properties": {
+                "title": "API Gateway — request và lỗi",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ "AWS/ApiGateway", "Count", "ApiId", "${HttpApi}", { "stat": "Sum", "label": "request" } ],
+                  [ "AWS/ApiGateway", "4xx", "ApiId", "${HttpApi}", { "stat": "Sum", "label": "4xx" } ],
+                  [ "AWS/ApiGateway", "5xx", "ApiId", "${HttpApi}", { "stat": "Sum", "label": "5xx" } ]
+                ],
+                "yAxis": { "left": { "min": 0 } }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 8, "y": 6, "width": 8, "height": 6,
+              "properties": {
+                "title": "Lambda — invocation và lỗi",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "${NotesFunction}", { "stat": "Sum", "label": "invocations" } ],
+                  [ "AWS/Lambda", "Errors", "FunctionName", "${NotesFunction}", { "stat": "Sum", "label": "errors" } ],
+                  [ "NoteCollab", "UnhandledErrors", { "stat": "Sum", "label": "unhandled (log)" } ]
+                ],
+                "yAxis": { "left": { "min": 0 } }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 16, "y": 6, "width": 8, "height": 6,
+              "properties": {
+                "title": "Lambda — thời gian chạy (ms)",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ "AWS/Lambda", "Duration", "FunctionName", "${NotesFunction}", { "stat": "p50", "label": "p50" } ],
+                  [ "AWS/Lambda", "Duration", "FunctionName", "${NotesFunction}", { "stat": "p95", "label": "p95" } ],
+                  [ "AWS/Lambda", "Duration", "FunctionName", "${NotesFunction}", { "stat": "Maximum", "label": "max" } ]
+                ],
+                "yAxis": { "left": { "min": 0 } }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "API Gateway — độ trễ (ms)",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ "AWS/ApiGateway", "Latency", "ApiId", "${HttpApi}", { "stat": "p50", "label": "p50" } ],
+                  [ "AWS/ApiGateway", "Latency", "ApiId", "${HttpApi}", { "stat": "p95", "label": "p95" } ],
+                  [ "AWS/ApiGateway", "IntegrationLatency", "ApiId", "${HttpApi}", { "stat": "p95", "label": "integration p95" } ]
+                ],
+                "yAxis": { "left": { "min": 0 } }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12, "y": 12, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB — capacity tiêu thụ",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ "AWS/DynamoDB", "ConsumedReadCapacityUnits", "TableName", "${NotesTable}", { "stat": "Sum", "label": "đọc" } ],
+                  [ "AWS/DynamoDB", "ConsumedWriteCapacityUnits", "TableName", "${NotesTable}", { "stat": "Sum", "label": "ghi" } ]
+                ],
+                "yAxis": { "left": { "min": 0 } }
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0, "y": 18, "width": 12, "height": 6,
+              "properties": {
+                "title": "DynamoDB — throttle và lỗi hệ thống",
+                "region": "${AWS::Region}",
+                "view": "timeSeries",
+                "stacked": false,
+                "period": 300,
+                "metrics": [
+                  [ "AWS/DynamoDB", "ThrottledRequests", "TableName", "${NotesTable}", { "stat": "Sum", "label": "throttled" } ],
+                  [ "AWS/DynamoDB", "SystemErrors", "TableName", "${NotesTable}", { "stat": "Sum", "label": "system errors" } ]
+                ],
+                "yAxis": { "left": { "min": 0 } }
+              }
+            },
+            {
+              "type": "text",
+              "x": 12, "y": 18, "width": 12, "height": 6,
+              "properties": {
+                "markdown": "**Cần biết khi đọc dashboard**\n\n- 4xx tăng vọt thường là token hết hạn (bình thường) hoặc client gọi sai route.\n- `unhandled (log)` bắt các lỗi mà dòng `Lambda errors` bỏ sót: handler đã catch và trả 500, nên hàm vẫn tính là chạy thành công.\n- 409 không phải lỗi hệ thống — đó là optimistic locking làm đúng việc: tab cũ không được ghi đè.\n- DynamoDB on-demand gần như không throttle; nếu có, kiểm tra hot partition (mọi note của một user nằm cùng `PK`)."
+              }
+            }
+          ]
+        }
+
+Outputs:
+  ApiUrl:
+    Description: Base URL cua API
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  HelloUrl:
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/hello"
+  NotesUrl:
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com/notes"
+  TableName:
+    Value: !Ref NotesTable
+  ImagesBucket:
+    Description: Bucket chua anh dinh kem (private)
+    Value: !Ref ImagesBucket
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito App Client ID (SPA, khong secret)
+    Value: !Ref UserPoolClient
+  CognitoHostedUiDomain:
+    Description: Domain Hosted UI
+    Value: !Sub "https://${UserPoolDomain}.auth.${AWS::Region}.amazoncognito.com"
+  CognitoIssuer:
+    Description: JWT issuer
+    Value: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}"
+  AlertTopicArn:
+    Description: SNS topic nhan canh bao (M7)
+    Value: !Ref AlertTopic
+  DashboardName:
+    Description: Ten dashboard CloudWatch (M7)
+    Value: !Ref NotesDashboard

@@ -1,0 +1,12 @@
+version = 0.1
+
+[default.global.parameters]
+region = "ap-southeast-1"
+
+[default.deploy.parameters]
+stack_name = "notecollab"
+resolve_s3 = true
+s3_prefix = "notecollab"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+disable_rollback = false
